@@ -261,6 +261,12 @@ namespace MyMouseShare
 
         internal static bool InjectKey(int virtualKey, int scan, int flags)
         {
+            if (virtualKey == 0xA0 || virtualKey == 0xA1 || virtualKey == 0x10)
+            {
+                // Windows expects Shift scan codes without the extended-key prefix.
+                scan = virtualKey == 0xA1 || (virtualKey == 0x10 && scan == 0x36) ? 0x36 : 0x2A;
+                flags &= ~1;
+            }
             bool useScan = scan != 0 && virtualKey != 0x13;
             var key = new Key { Virtual = (ushort)(useScan ? 0 : virtualKey), Scan = (ushort)scan,
                 Flags = (uint)(flags | (useScan ? 8 : 0)) };
@@ -419,7 +425,7 @@ namespace MyMouseShare
 
         internal Desk(bool startInTray = false)
         {
-            Text = "MyMouseShare 3.3";
+            Text = "MyMouseShare 3.4";
             using (Stream resource = typeof(Desk).Assembly.GetManifestResourceStream("MyMouseShare.ico"))
             using (var embedded = new Icon(resource))
                 mouseIcon = (Icon)embedded.Clone();
@@ -429,7 +435,7 @@ namespace MyMouseShare
             var exit = new ToolStripMenuItem("Exit", null, delegate { exiting = true; Close(); });
             var menu = new ContextMenuStrip();
             menu.Items.AddRange(new ToolStripItem[] { open, trayDisconnect, new ToolStripSeparator(), exit });
-            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 3.3", ContextMenuStrip = menu, Visible = true };
+            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 3.4", ContextMenuStrip = menu, Visible = true };
             tray.DoubleClick += delegate { OpenFromTray(); };
             if (startInTray)
             {
@@ -894,6 +900,7 @@ namespace MyMouseShare
         }
     }
 }
+
 
 
 

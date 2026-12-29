@@ -6,7 +6,9 @@
 
 One keyboard and mouse for two Windows PCs on the same network. Switch between machines without reaching for a second keyboard, copy text in either direction, and paste files straight into File Explorer.
 
-**[Download MyMouseShare 3.3](downloads/MyMouseShare-v3.3.zip)** · Windows · C# / Windows Forms
+**[Download MyMouseShare 3.4](downloads/MyMouseShare-v3.4.zip)** · Windows · C# / Windows Forms
+
+**New in 3.4:** Fixed a Windows input issue where the receiving PC could ignore right Shift. The fix was confirmed on a two-PC setup.
 
 ## What it does
 
@@ -28,7 +30,7 @@ One keyboard and mouse for two Windows PCs on the same network. Switch between m
 3. On the sending PC, paste the code into MyMouseShare, choose the receiving PC's side, and click **Connect**.
 4. Leave **Share copied files on paste** checked on both PCs. You can enable or disable **Share clipboard text** separately. A change to either option takes effect the next time you connect.
 
-Version 3.3 works with versions 3.0 through 3.2 and accepts the same pairing codes. Update the receiving PC first to get the context-menu pointer fix. Versions 0.1 and 2.0 require the current version on both PCs and a new pairing code. The prior Windows Firewall rule can be reused if the install path and peer IP have stayed the same. If you need to recreate it, run **Allow-MyMouseShareReceiver.cmd** on the receiving PC and enter the sending PC's current LAN IPv4 address.
+Version 3.4 works with versions 3.0 through 3.3 and accepts the same pairing codes. Update the receiving PC to get the right Shift fix. Versions 0.1 and 2.0 require the current version on both PCs and a new pairing code. The prior Windows Firewall rule can be reused if the install path and peer IP have stayed the same. If you need to recreate it, run **Allow-MyMouseShareReceiver.cmd** on the receiving PC and enter the sending PC's current LAN IPv4 address.
 
 ## Installation folder
 
