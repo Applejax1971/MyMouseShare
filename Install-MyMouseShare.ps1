@@ -143,7 +143,13 @@ $link = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs
 $link.TargetPath = $target
 $link.WorkingDirectory = $installFolder
 $link.Save()
+$startup = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'MyMouseShare.lnk'))
+$startup.TargetPath = $target
+$startup.Arguments = '--startup'
+$startup.WorkingDirectory = $installFolder
+$startup.Save()
 [void](New-Item -Path $settings -Force)
 [void](New-ItemProperty -LiteralPath $settings -Name InstallDirectory -Value $installFolder -PropertyType String -Force)
 Start-Process -FilePath $target -WorkingDirectory $installFolder
+
 

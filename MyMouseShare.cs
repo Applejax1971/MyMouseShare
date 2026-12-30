@@ -289,8 +289,7 @@ namespace MyMouseShare
     {
         private readonly Dictionary<int, Packet> held = new Dictionary<int, Packet>();
         private readonly Connection connection;
-        private readonly Action<bool> pointerActivity;
-        private readonly Action<bool> menuPointer;
+        private readonly Action<bool> pointerActivity, menuPointer;
         private bool active;
         private int edge;
         private DateTime entered;
@@ -335,9 +334,12 @@ namespace MyMouseShare
                     int key = packet.A * 2 + (packet.C & 1);
                     if (Native.InjectKey(packet.A, packet.B, packet.C))
                     {
-                        if (packet.A == 0x1B && (packet.C & 2) == 0 && menuPointer != null)
-                            menuPointer(false);
-                        if ((packet.C & 2) == 0) held[key] = packet;
+                        if ((packet.C & 2) == 0)
+                        {
+                            held[key] = packet;
+                            if (menuPointer != null && (packet.A == 0x1B || packet.A == 0x0D))
+                                menuPointer(false);
+                        }
                         else held.Remove(key);
                     }
                     break;
@@ -381,14 +383,13 @@ namespace MyMouseShare
                 else
                 {
                     held.Remove(key);
-                    if (menuPointer != null && (flag == 2 || flag == 8))
-                        menuPointer(flag == 8);
+                    if (menuPointer != null && (flag == 2 || flag == 8)) menuPointer(flag == 8);
                 }
             }
         }
     }
 
-    internal sealed class Desk : Form
+    internal sealed partial class Desk : Form
     {
         private readonly TextBox pairing = new TextBox { Width = 430 };
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(460, 0) };
@@ -396,7 +397,7 @@ namespace MyMouseShare
         private readonly CheckBox shareFiles = new CheckBox { Text = "Share copied files on paste", Checked = true, AutoSize = true };
         private readonly CheckBox shareClipboard = new CheckBox { Text = "Share clipboard text", Checked = true, AutoSize = true };
         private readonly CheckBox showPing = new CheckBox { Text = "Ping the pointer when it arrives", Checked = true, AutoSize = true };
-        private readonly CheckBox forcePointer = new CheckBox { Text = "Always draw a pointer while receiving", AutoSize = true };
+        private readonly CheckBox forcePointer = new CheckBox { Text = "Add a ring around the pointer while receiving", AutoSize = true };
         private readonly ClipboardBridge clipboard = new ClipboardBridge();
         private readonly CursorPing ping = new CursorPing();
         private readonly NotifyIcon tray;
@@ -423,19 +424,19 @@ namespace MyMouseShare
         private int direction;
         private bool edgeSwitch;
 
-        internal Desk(bool startInTray = false)
+        internal Desk(bool startInTray = false, bool restoreStartup = false)
         {
-            Text = "MyMouseShare 3.4";
+            Text = "MyMouseShare 3.6.4";
             using (Stream resource = typeof(Desk).Assembly.GetManifestResourceStream("MyMouseShare.ico"))
             using (var embedded = new Icon(resource))
                 mouseIcon = (Icon)embedded.Clone();
             Icon = mouseIcon;
             var open = new ToolStripMenuItem("Open MyMouseShare", null, delegate { OpenFromTray(); });
-            trayDisconnect = new ToolStripMenuItem("Disconnect", null, delegate { Stop("Disconnected."); }) { Enabled = false };
+            trayDisconnect = new ToolStripMenuItem("Disconnect", null, delegate { DisconnectByChoice(); }) { Enabled = false };
             var exit = new ToolStripMenuItem("Exit", null, delegate { exiting = true; Close(); });
             var menu = new ContextMenuStrip();
             menu.Items.AddRange(new ToolStripItem[] { open, trayDisconnect, new ToolStripSeparator(), exit });
-            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 3.4", ContextMenuStrip = menu, Visible = true };
+            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 3.6.4", ContextMenuStrip = menu, Visible = true };
             tray.DoubleClick += delegate { OpenFromTray(); };
             if (startInTray)
             {
@@ -443,14 +444,15 @@ namespace MyMouseShare
                 WindowState = FormWindowState.Minimized;
                 Shown += delegate { Hide(); };
             }
-            ClientSize = new Size(485, 360);
+            ClientSize = new Size(520, 520);
             MinimumSize = new Size(500, 275);
             StartPosition = FormStartPosition.CenterScreen;
             var column = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
                 WrapContents = false, Padding = new Padding(13), AutoScroll = true };
             column.Controls.Add(new Label { Text = "Share your keyboard and mouse between two PCs", AutoSize = true,
                 Font = new Font("Segoe UI", 12, FontStyle.Bold), Margin = new Padding(3, 4, 3, 12) });
-            column.Controls.Add(new Label { Text = "Pairing code from the receiving PC", AutoSize = true });
+            AddProfileControls(column);
+            column.Controls.Add(new Label { Text = "Pairing code for a new PC", AutoSize = true });
             column.Controls.Add(pairing);
             column.Controls.Add(left);
             column.Controls.Add(edges);
@@ -458,6 +460,8 @@ namespace MyMouseShare
             column.Controls.Add(shareFiles);
             column.Controls.Add(showPing);
             column.Controls.Add(forcePointer);
+            column.Controls.Add(alwaysBackup);
+            column.Controls.Add(reconnect);
             var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 7, 0, 7) };
             row.Controls.AddRange(new Control[] { listen, copy, send, stop });
             column.Controls.Add(row);
@@ -466,9 +470,18 @@ namespace MyMouseShare
             Font = new Font("Segoe UI", 9);
             status.Text = "Choose Receive on the other PC, then paste its pairing code here.";
             forcePointer.CheckedChanged += delegate { ping.ForcePointer = forcePointer.Checked; };
+            LoadSetup();
+            ping.AlwaysBackup = alwaysBackup.Checked;
+            alwaysBackup.CheckedChanged += delegate
+            {
+                ping.AlwaysBackup = alwaysBackup.Checked;
+                Remember(setup.Mode, setup.Selected);
+            };
+            reconnect.CheckedChanged += delegate { Remember(setup.Mode, setup.Selected); };
+            if (restoreStartup) Shown += delegate { RestoreStartupRole(); };
             send.Click += delegate { Guard(StartSender); };
             listen.Click += delegate { Guard(StartReceiver); };
-            stop.Click += delegate { Stop("Disconnected."); };
+            stop.Click += delegate { DisconnectByChoice(); };
             copy.Click += delegate { Guard(() => clipboard.CopyPairingCode(pairing.Text)); };
             health.Tick += delegate
             {
@@ -507,6 +520,7 @@ namespace MyMouseShare
             clipboard.Reset();
             stop.Enabled = trayDisconnect.Enabled = true;
             pairing.ReadOnly = true;
+            SetProfileControls(false);
             return session.Token;
         }
 
@@ -537,6 +551,7 @@ namespace MyMouseShare
             CancellationToken token = BeginSession(false);
             pairing.Text = details.Code;
             copy.Enabled = true;
+            Remember("receive", setup.Selected);
             status.Text = "Ready. Copy the pairing code to the PC with the keyboard and mouse.";
             RunWorker(() =>
             {
@@ -600,14 +615,17 @@ namespace MyMouseShare
 
         private void StartSender()
         {
-            Pairing details = Pairing.Parse(pairing.Text);
+            var saved = savedPcs.SelectedItem as SavedPc;
+            bool useSaved = saved != null && String.IsNullOrWhiteSpace(pairing.Text);
+            Pairing details = Pairing.Parse(useSaved ? saved.Code : pairing.Text);
+            string displayName = useSaved ? saved.Alias : details.Host;
             direction = left.Checked ? -1 : 1;
             edgeSwitch = edges.Checked;
             bool share = shareClipboard.Checked;
             bool files = shareFiles.Checked;
             CancellationToken token = BeginSession(true);
             InstallHooks();
-            status.Text = "Connecting to " + details.Host + "…";
+            status.Text = "Connecting to " + displayName + "…";
             RunWorker(() =>
             {
                 while (!token.IsCancellationRequested)
@@ -632,7 +650,8 @@ namespace MyMouseShare
                                     clipboard.Reset();
                                     link = connection;
                                     connected = true;
-                                    status.Text = "Connected to " + details.Host +
+                                    RememberConnection(details, useSaved ? saved : null);
+                                    status.Text = "Connected to " + displayName +
                                         "." + ClipboardStatus(connection) + " " +
                                         "Press Ctrl+Alt+F12 to switch.";
                                 }), packet =>
@@ -717,6 +736,7 @@ namespace MyMouseShare
 
         private void Stop(string message)
         {
+            bool wasReceiving = listener != null;
             Local();
             ping.Track(false);
             if (session != null) session.Cancel();
@@ -733,6 +753,8 @@ namespace MyMouseShare
             keyboard = mouse = IntPtr.Zero;
             send.Enabled = listen.Enabled = left.Enabled = edges.Enabled = shareClipboard.Enabled = shareFiles.Enabled = true;
             pairing.ReadOnly = false;
+            if (wasReceiving) pairing.Clear();
+            SetProfileControls(true);
             stop.Enabled = copy.Enabled = trayDisconnect.Enabled = false;
             status.Text = message;
         }
@@ -767,6 +789,7 @@ namespace MyMouseShare
                 base.OnFormClosing(args);
                 return;
             }
+            Remember(setup.Mode, setup.Selected);
             Stop("Closed.");
             ping.Close();
             if (worker != null) worker.Join(2300);
@@ -895,11 +918,19 @@ namespace MyMouseShare
             bool first;
             using (var instance = new Mutex(true, @"Local\MyMouseShare", out first))
             {
-                if (first) Application.Run(new Desk(Array.IndexOf(args, "--tray") >= 0));
+                bool startup = Array.IndexOf(args, "--startup") >= 0;
+                if (first) Application.Run(new Desk(startup || Array.IndexOf(args, "--tray") >= 0, startup));
             }
         }
     }
 }
+
+
+
+
+
+
+
 
 
 

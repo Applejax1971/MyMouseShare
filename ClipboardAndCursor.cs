@@ -154,10 +154,16 @@ namespace MyMouseShare
         private static readonly Color Mask = Color.Fuchsia;
         private readonly Timer frames = new Timer { Interval = 16 };
         private readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
-        private bool tracking;
-        private bool menuTracking;
-        private bool fallback;
+        private bool tracking, menuRequested, menuUnderPointer;
+        private IntPtr nativeCursor;
+        private Point cursorHotspot;
+        private bool nativeCursorReady, drawBackup;
+        private Point lastHoverPoint;
+        private IntPtr hoverCursor;
+        private long nextHoverSample, nextStackRefresh;
+        private readonly System.Diagnostics.Stopwatch hoverClock = System.Diagnostics.Stopwatch.StartNew();
         internal bool ForcePointer { get; set; }
+        internal bool AlwaysBackup { get; set; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct CursorInfo
@@ -166,6 +172,35 @@ namespace MyMouseShare
             internal IntPtr Cursor;
             internal Point Location;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IconInfo
+        {
+            internal int IsIcon, X, Y;
+            internal IntPtr Mask, Color;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GuiThreadInfo
+        {
+            internal int Size, Flags;
+            internal IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+            internal Rectangle CaretBounds;
+        }
+
+        [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int count);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message,
+            IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+        [DllImport("user32.dll", EntryPoint = "LoadCursorW")]
+        private static extern IntPtr LoadCursor(IntPtr instance, IntPtr resource);
+        [DllImport("user32.dll")] private static extern bool GetIconInfo(IntPtr icon, out IconInfo info);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr handle);
+        [DllImport("user32.dll")] private static extern bool DrawIconEx(IntPtr dc, int x, int y,
+            IntPtr icon, int width, int height, uint step, IntPtr brush, uint flags);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -211,7 +246,7 @@ namespace MyMouseShare
             tracking = active;
             if (!active)
             {
-                menuTracking = false;
+                menuRequested = menuUnderPointer = false;
                 clock.Reset();
             }
             UpdateOverlay();
@@ -219,7 +254,7 @@ namespace MyMouseShare
 
         internal void TrackMenu(bool open)
         {
-            menuTracking = tracking && open;
+            menuRequested = tracking && open;
             UpdateOverlay();
         }
 
@@ -228,8 +263,31 @@ namespace MyMouseShare
         private void UpdateOverlay()
         {
             var info = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
-            fallback = tracking && (ForcePointer || menuTracking || !GetCursorInfo(ref info) || (info.Flags & 1) == 0);
-            if (!Pulsing && !fallback)
+            drawBackup = false;
+            if (tracking)
+            {
+                bool haveCursor = GetCursorInfo(ref info);
+                IntPtr shape = haveCursor ? info.Cursor : IntPtr.Zero;
+                Point point = Cursor.Position;
+                long now = hoverClock.ElapsedMilliseconds;
+                if (now >= nextHoverSample)
+                {
+                    nextHoverSample = now + (point == lastHoverPoint ? 80 : 32);
+                    lastHoverPoint = point;
+                    hoverCursor = Native.Down(1) ? IntPtr.Zero : FindResizeCursor(point);
+                    menuUnderPointer = IsMenuOpen(point);
+                }
+                bool needsResizeCue = !Native.Down(1) && hoverCursor != IntPtr.Zero && hoverCursor != shape;
+                drawBackup = AlwaysBackup || menuRequested || menuUnderPointer || !haveCursor || (info.Flags & 1) == 0 || shape == IntPtr.Zero || needsResizeCue;
+                if (needsResizeCue) shape = hoverCursor;
+                if (shape == IntPtr.Zero) shape = LoadCursor(IntPtr.Zero, new IntPtr(32512));
+                if (shape != nativeCursor)
+                {
+                    nativeCursor = shape;
+                    nativeCursorReady = ReadHotspot(shape);
+                }
+            }
+            if (!Pulsing && !drawBackup && !(tracking && ForcePointer))
             {
                 if (Visible) Hide();
                 if (!tracking) frames.Stop();
@@ -251,8 +309,11 @@ namespace MyMouseShare
         {
             Point pointer = Cursor.Position;
             int left = pointer.X - Diameter / 2, top = pointer.Y - Diameter / 2;
-            if (Visible && menuTracking)
+            if (Visible && tracking)
             {
+                long now = hoverClock.ElapsedMilliseconds;
+                if (Left == left && Top == top && now < nextStackRefresh) return;
+                nextStackRefresh = now + 100;
                 const uint NoSize = 0x0001, NoActivate = 0x0010, NoOwnerZOrder = 0x0200;
                 SetWindowPos(Handle, new IntPtr(-1), left, top, 0, 0, NoSize | NoActivate | NoOwnerZOrder);
             }
@@ -267,7 +328,102 @@ namespace MyMouseShare
                 DrawRing(args.Graphics, progress);
                 DrawRing(args.Graphics, progress - 0.22);
             }
-            if (fallback) DrawPointer(args.Graphics);
+            if (tracking)
+            {
+                if (ForcePointer) DrawRing(args.Graphics, 0.12);
+                if (drawBackup && !DrawNativePointer(args.Graphics)) DrawPointer(args.Graphics);
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0084)
+            {
+                message.Result = new IntPtr(-1); // HTTRANSPARENT
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        private static bool IsMenuOpen(Point point)
+        {
+            var thread = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+            const int MenuFlags = 0x0004 | 0x0008 | 0x0010;
+            if (GetGUIThreadInfo(0, ref thread) && (thread.Flags & MenuFlags) != 0) return true;
+
+            IntPtr window = WindowFromPoint(point);
+            if (window == IntPtr.Zero) return false;
+            return IsPopupClass(window) || IsPopupClass(GetAncestor(window, 2));
+        }
+
+        private static bool IsPopupClass(IntPtr window)
+        {
+            var name = new StringBuilder(128);
+            if (GetClassName(window, name, name.Capacity) == 0) return false;
+            string value = name.ToString();
+            return value == "#32768" || value == "ComboLBox" ||
+                value == "Microsoft.UI.Content.PopupWindowSiteBridge";
+        }
+
+        private static IntPtr FindResizeCursor(Point point)
+        {
+            IntPtr window = WindowFromPoint(point);
+            if (window == IntPtr.Zero) return IntPtr.Zero;
+
+            int hit = HitTest(window, point);
+            int cursor = ResizeCursorId(hit);
+            if (cursor == 0)
+            {
+                IntPtr root = GetAncestor(window, 2); // GA_ROOT
+                if (root != IntPtr.Zero && root != window) cursor = ResizeCursorId(HitTest(root, point));
+            }
+            return cursor == 0 ? IntPtr.Zero : LoadCursor(IntPtr.Zero, new IntPtr(cursor));
+        }
+
+        private static int HitTest(IntPtr window, Point point)
+        {
+            int packed = unchecked((ushort)point.X | ((ushort)point.Y << 16));
+            IntPtr result;
+            return SendMessageTimeout(window, 0x0084, IntPtr.Zero, new IntPtr(packed), 0x0002, 5, out result) == IntPtr.Zero
+                ? 0 : result.ToInt32();
+        }
+
+        private static int ResizeCursorId(int hit)
+        {
+            switch (hit)
+            {
+                case 10:
+                case 11: return 32644; // IDC_SIZEWE
+                case 12:
+                case 15: return 32645; // IDC_SIZENS
+                case 13:
+                case 17: return 32642; // IDC_SIZENWSE
+                case 14:
+                case 16: return 32643; // IDC_SIZENESW
+                default: return 0;
+            }
+        }
+
+        private bool ReadHotspot(IntPtr shape)
+        {
+            IconInfo icon;
+            if (shape == IntPtr.Zero || !GetIconInfo(shape, out icon)) return false;
+            cursorHotspot = new Point(icon.X, icon.Y);
+            if (icon.Mask != IntPtr.Zero) DeleteObject(icon.Mask);
+            if (icon.Color != IntPtr.Zero) DeleteObject(icon.Color);
+            return true;
+        }
+
+        private bool DrawNativePointer(Graphics graphics)
+        {
+            if (!nativeCursorReady) return false;
+            IntPtr dc = graphics.GetHdc();
+            try
+            {
+                return DrawIconEx(dc, Diameter / 2 - cursorHotspot.X, Diameter / 2 - cursorHotspot.Y,
+                    nativeCursor, 0, 0, 0, IntPtr.Zero, 3);
+            }
+            finally { graphics.ReleaseHdc(dc); }
         }
 
         private static void DrawPointer(Graphics graphics)
@@ -302,6 +458,11 @@ namespace MyMouseShare
         }
     }
 }
+
+
+
+
+
 
 
 

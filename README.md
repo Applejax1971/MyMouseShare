@@ -6,9 +6,9 @@
 
 One keyboard and mouse for two Windows PCs on the same network. Switch between machines without reaching for a second keyboard, copy text in either direction, and paste files straight into File Explorer.
 
-**[Download MyMouseShare 3.4](downloads/MyMouseShare-v3.4.zip)** · Windows · C# / Windows Forms
+**[Download MyMouseShare 3.6.4](downloads/MyMouseShare-v3.6.4.zip)** · Windows · C# / Windows Forms
 
-**New in 3.4:** Fixed a Windows input issue where the receiving PC could ignore right Shift. The fix was confirmed on a two-PC setup.
+[What changed in 3.6.4 and earlier](CHANGELOG.md)
 
 ## What it does
 
@@ -17,9 +17,10 @@ One keyboard and mouse for two Windows PCs on the same network. Switch between m
 | Keyboard and mouse sharing | Move through a screen edge or press **Ctrl+Alt+F12** to switch. |
 | Two-way text clipboard | Copy plain text on either PC and paste it on the other. Text and file sharing can be enabled separately. |
 | File Explorer copy and paste | Copy up to 128 regular files in Explorer. File contents stream over the network only when you paste. |
-| Cursor visibility | A sonar ring follows the arriving pointer. A fallback pointer stays visible over remote right-click menus. |
+| Cursor visibility | A sonar ring follows the arriving pointer. The receiver uses the native pointer when available, with a backup for menus and resize edges. |
 | Notification area | Close or minimize the window to keep sharing in the background. The mouse icon opens the app, disconnects, or exits. |
 | Connection recovery | Local control returns after a dropped connection, held keys are released on the receiving PC, and the sender tries to reconnect. |
+| Saved PCs and sign-in startup | Name your saved PCs and resume the last connection at Windows sign-in. |
 | Encrypted pairing | Peers use TLS, a pinned certificate fingerprint, and a pairing code. |
 | Installer | Choose an install folder or use the suggested per-user location. Start the app later from the Start menu. |
 
@@ -30,13 +31,19 @@ One keyboard and mouse for two Windows PCs on the same network. Switch between m
 3. On the sending PC, paste the code into MyMouseShare, choose the receiving PC's side, and click **Connect**.
 4. Leave **Share copied files on paste** checked on both PCs. You can enable or disable **Share clipboard text** separately. A change to either option takes effect the next time you connect.
 
-Version 3.4 works with versions 3.0 through 3.3 and accepts the same pairing codes. Update the receiving PC to get the right Shift fix. Versions 0.1 and 2.0 require the current version on both PCs and a new pairing code. The prior Windows Firewall rule can be reused if the install path and peer IP have stayed the same. If you need to recreate it, run **Allow-MyMouseShareReceiver.cmd** on the receiving PC and enter the sending PC's current LAN IPv4 address.
+Version 3.6.4 works with the stable 3.0 through 3.4 releases and accepts the same pairing codes. The right Shift fix from 3.4 is included. Versions 0.1 and 2.0 require the current version on both PCs and a new pairing code. The prior Windows Firewall rule can be reused if the install path and peer IP have stayed the same. If you need to recreate it, run **Allow-MyMouseShareReceiver.cmd** on the receiving PC and enter the sending PC's current LAN IPv4 address.
 
 ## Installation folder
 
 New installs suggest **%LOCALAPPDATA%\Programs\MyMouseShare**. Upgrades suggest the current installation folder so Start menu shortcuts and any existing firewall rule can keep pointing at the same executable. You can choose a different folder during setup. If you move the receiving PC's installation and previously ran the firewall helper, run it again so it points to the new executable.
 
 Once the installer window closes, you can delete the ZIP and the extracted download folder. Open the installed app from the Windows Start menu.
+
+## Saved PCs and sign-in startup
+
+Copy a receiving PC's pairing code once. On the sending PC, paste it, enter an alias, and click **Save PC**. Select it under **Saved receiving PCs**, then click **Connect to [alias]**. To rename a saved PC, select it, edit its alias with the pairing-code field empty, and click **Save PC**. The saved codes are encrypted for the current Windows user and stay on that PC.
+
+The installer adds a Windows Startup shortcut. MyMouseShare starts in the tray after signing into Windows and resumes the last receiving session or the last connection to a saved PC. The keyboard and mouse stay local until you switch control. **Disconnect** ends the connection for the current Windows session. At the next sign-in, MyMouseShare reconnects to the last PC it successfully connected to, or resumes Receive mode if that was its last role. Clear **Resume last session at Windows sign-in** to launch without reconnecting. To stop automatic launch entirely, disable **MyMouseShare** under **Settings → Apps → Startup**.
 
 ## Run in the notification area
 
@@ -52,14 +59,20 @@ For a shortcut that launches hidden, add the argument **--tray** after the quote
 
 Copy shares the filenames, sizes, and modification times. MyMouseShare only opens and streams the files when the destination requests their contents. Windows chooses the destination, handles duplicate filename prompts, and controls the progress and cancellation UI. Canceling stops further requests once the active read returns. Up to 128 regular files per selection are supported. Folders, symbolic links, and Cut/Move are outside this release's scope. Pasting never deletes the source files.
 
-The receiving PC draws a fallback pointer above a remote right-click menu. It stops drawing the menu pointer after a left click, Escape, or a return to the sending PC. On the receiving PC, enable **Always draw a pointer while receiving** if the Windows pointer disappears outside menus.
+The receiving PC prefers its native Windows pointer. It draws a click-through backup when Windows reports the pointer hidden when a menu is open, or when resize arrows are missing at a window edge. If the pointer disappears on a particular PC, enable **Always draw backup pointer while receiving**. Enable **Add a ring around the pointer while receiving** for an additional visual cue.
+
+## Windows cursor visibility and Mouse Keys
+
+Windows can hide its native pointer on a receiving PC that has no physical mouse attached, even while hover, clicks, and scrolling still work. Microsoft documents the same Windows behavior for mouse sharing. A reddish outline can appear when MyMouseShare draws its backup pointer while the native cursor is unavailable or hidden.
+
+1. On the **receiving PC**, open **Settings → Accessibility → Mouse** and turn on **Mouse Keys**.
+2. Leave **Always draw backup pointer while receiving** unchecked in MyMouseShare. Open the Windows Start menu or an options menu and move the pointer across it.
+3. If the reddish outline or hidden pointer returns after a reboot, turn **Mouse Keys off and back on**. This restored the native pointer in testing even though the setting still appeared enabled.
+
+A spare mouse plugged into the receiving PC is another Windows workaround. [Microsoft’s mouse-sharing troubleshooting guide](https://learn.microsoft.com/windows/powertoys/mouse-without-borders#troubleshooting)
 
 ## Build from source
 
 Run from the extracted project folder in Command Prompt with .NET Framework 4.x installed.
 
-    %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /r:System.Security.dll /win32icon:MyMouseShare.ico /resource:MyMouseShare.ico,MyMouseShare.ico /out:MyMouseShare.exe MyMouseShare.cs ClipboardAndCursor.cs FileClipboard.cs
-
-
-
-
+    %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /r:System.Security.dll /win32icon:MyMouseShare.ico /resource:MyMouseShare.ico,MyMouseShare.ico /out:MyMouseShare.exe MyMouseShare.cs ClipboardAndCursor.cs FileClipboard.cs SavedConnections.cs
