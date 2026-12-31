@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
@@ -11,6 +11,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Text;
 using System.Windows.Forms;
 
@@ -29,8 +30,8 @@ namespace MyMouseShare
         internal Packet(byte kind, byte[] payload, int b = 0, int c = 0)
         { Kind = kind; Payload = payload; A = payload.Length; B = b; C = c; Text = null; }
 
-        internal bool IsFile { get { return Kind >= FileOffer && Kind <= FileData; } }
-        internal const byte Ping = 1, Enter = 2, Leave = 3, Key = 4, Move = 5, Button = 6, Return = 7, ClipboardText = 8, FileOffer = 9, FileRead = 10, FileData = 11;
+        internal bool IsFile { get { return (Kind >= FileOffer && Kind <= FileData) || Kind == DragOffer || Kind == DragCommit; } }
+        internal const byte Ping = 1, Enter = 2, Leave = 3, Key = 4, Move = 5, Button = 6, Return = 7, ClipboardText = 8, FileOffer = 9, FileRead = 10, FileData = 11, ClipboardImage = 12, DragOffer = 13, DragCommit = 14, RefreshMouseKeys = 15;
     }
 
     internal sealed class Pairing
@@ -84,6 +85,16 @@ namespace MyMouseShare
         private readonly BlockingCollection<Packet> queue = new BlockingCollection<Packet>(256);
         private int closed;
         private volatile int capabilities;
+        private volatile bool peerSupportsImages, peerSupportsDrag;
+        private bool allowDrag;
+        internal bool DragEnabled { get { return FilesEnabled && allowDrag && peerSupportsDrag; } }
+        private const int DragSupportMarker = 0x44524148;
+        internal volatile bool PeerSupportsMouseKeysRefresh;
+        private const int MouseKeysSupportMarker = 0x4D4B4559;
+        private int imageQueued;
+        private const int ImageSupportMarker = 0x4D4D5349;
+        internal bool ImagesEnabled { get { return ClipboardEnabled && peerSupportsImages; } }
+        internal const int ImageLimit = 8 * 1024 * 1024;
         internal bool ClipboardEnabled { get { return (capabilities & 1) != 0; } }
         internal bool FilesEnabled { get { return (capabilities & 2) != 0; } }
         internal readonly FileExchange Files;
@@ -95,8 +106,18 @@ namespace MyMouseShare
 
         internal bool Send(Packet packet)
         {
-            if (!Alive || (packet.Kind == Packet.ClipboardText && !ClipboardEnabled) ||
-                (packet.IsFile && !FilesEnabled)) return false;
+            if (!Alive || (packet.Kind == Packet.RefreshMouseKeys && !PeerSupportsMouseKeysRefresh) ||
+                (packet.Kind == Packet.ClipboardText && !ClipboardEnabled) ||
+                (packet.IsFile && !FilesEnabled) ||
+                ((packet.Kind == Packet.DragOffer || packet.Kind == Packet.DragCommit) && !DragEnabled)) return false;
+            if (packet.Kind == Packet.ClipboardImage)
+            {
+                if (!ImagesEnabled || packet.A <= 0 || packet.A > ImageLimit ||
+                    Interlocked.CompareExchange(ref imageQueued, 1, 0) != 0) return false;
+                if (queue.TryAdd(packet)) return true;
+                Interlocked.Exchange(ref imageQueued, 0);
+                return false;
+            }
             if (queue.TryAdd(packet)) return true;
             // Motion is replaceable. A lost release or state command requires a disconnect.
             if (packet.Kind == Packet.Move) return true;
@@ -125,8 +146,9 @@ namespace MyMouseShare
         }
 
         internal void Run(Pairing pairing, X509Certificate2 certificate,
-            Action ready, Action<Packet> receive, bool shareClipboard, bool shareFiles = false)
+            Action ready, Action<Packet> receive, bool shareClipboard, bool shareFiles = false, bool shareDrag = false)
         {
+            allowDrag = shareDrag;
             int supported = (shareClipboard ? 1 : 0) | (shareFiles ? 2 : 0);
             client.NoDelay = true;
             client.ReceiveTimeout = 4500;
@@ -167,6 +189,15 @@ namespace MyMouseShare
                     try
                     {
                         byte[] bytes = new byte[13];
+                        bytes[0] = Packet.Ping;
+                        // Older versions already ignore the header fields of Ping.
+                        if (ClipboardEnabled)
+                            Buffer.BlockCopy(BitConverter.GetBytes(ImageSupportMarker), 0, bytes, 1, 4);
+                        if (FilesEnabled && allowDrag)
+                            Buffer.BlockCopy(BitConverter.GetBytes(DragSupportMarker), 0, bytes, 5, 4);
+                        if (certificate != null)
+                            Buffer.BlockCopy(BitConverter.GetBytes(MouseKeysSupportMarker), 0, bytes, 9, 4);
+                        secure.Write(bytes, 0, bytes.Length);
                         while (Alive)
                         {
                             Packet packet;
@@ -182,6 +213,7 @@ namespace MyMouseShare
                             if (text != null) secure.Write(text, 0, text.Length);
                             if (packet.Payload != null && packet.Payload.Length != 0)
                                 secure.Write(packet.Payload, 0, packet.Payload.Length);
+                            if (packet.Kind == Packet.ClipboardImage) Interlocked.Exchange(ref imageQueued, 0);
                         }
                     }
                     catch (Exception) { Dispose(); }
@@ -212,7 +244,33 @@ namespace MyMouseShare
                                 BitConverter.ToInt32(bytes, 5), BitConverter.ToInt32(bytes, 9));
                             if (!Files.Handle(packet)) receive(packet);
                         }
-                        else if (bytes[0] != Packet.Ping)
+                        else if (bytes[0] == Packet.DragOffer || bytes[0] == Packet.DragCommit)
+                        {
+                            int length = BitConverter.ToInt32(bytes, 1);
+                            if (!DragEnabled || (bytes[0] == Packet.DragOffer ?
+                                length < 20 || length > FileOffer.MaxMetadata : length != 16))
+                                throw new InvalidDataException("Invalid drag message.");
+                            byte[] payload = ReadExact(secure, length);
+                            if (bytes[0] == Packet.DragOffer) receive(new Packet(Packet.DragOffer, payload));
+                            else Files.ApproveDrag(new Guid(payload));
+                        }
+                        else if (bytes[0] == Packet.ClipboardImage)
+                        {
+                            int length = BitConverter.ToInt32(bytes, 1);
+                            if (!ImagesEnabled || length <= 0 || length > ImageLimit)
+                                throw new InvalidDataException("Invalid clipboard image message.");
+                            receive(new Packet(Packet.ClipboardImage, ReadExact(secure, length)));
+                        }
+                        else if (bytes[0] == Packet.Ping)
+                        {
+                            if (ClipboardEnabled && BitConverter.ToInt32(bytes, 1) == ImageSupportMarker)
+                                peerSupportsImages = true;
+                            if (certificate == null && BitConverter.ToInt32(bytes, 9) == MouseKeysSupportMarker)
+                                PeerSupportsMouseKeysRefresh = true;
+                            if (FilesEnabled && BitConverter.ToInt32(bytes, 5) == DragSupportMarker)
+                                peerSupportsDrag = true;
+                        }
+                        else
                             receive(new Packet(bytes[0], BitConverter.ToInt32(bytes, 1),
                                 BitConverter.ToInt32(bytes, 5), BitConverter.ToInt32(bytes, 9)));
                     }
@@ -252,6 +310,8 @@ namespace MyMouseShare
         [DllImport("user32.dll")] internal static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll")] internal static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
+        [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr handle, int id);
         [DllImport("user32.dll")] internal static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] internal static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
@@ -290,12 +350,13 @@ namespace MyMouseShare
         private readonly Dictionary<int, Packet> held = new Dictionary<int, Packet>();
         private readonly Connection connection;
         private readonly Action<bool> pointerActivity, menuPointer;
+        private readonly Action<int> dragEdge;
         private bool active;
         private int edge;
         private DateTime entered;
 
-        internal Receiver(Connection link, Action<bool> trackPointer, Action<bool> trackMenu = null)
-        { connection = link; pointerActivity = trackPointer; menuPointer = trackMenu; }
+        internal Receiver(Connection link, Action<bool> trackPointer, Action<bool> trackMenu = null, Action<int> trackEdge = null)
+        { connection = link; pointerActivity = trackPointer; menuPointer = trackMenu; dragEdge = trackEdge; }
 
         internal void Release()
         {
@@ -306,10 +367,13 @@ namespace MyMouseShare
             }
             held.Clear();
             if (active && pointerActivity != null) pointerActivity(false);
+            if (active && dragEdge != null) dragEdge(0);
             active = false;
         }
 
-        internal void Receive(Packet packet)
+        internal bool HasControl { get { return active; } }
+
+        internal void Receive(Packet packet, bool dragging = false)
         {
             if (packet.Kind == Packet.Enter)
             {
@@ -322,6 +386,7 @@ namespace MyMouseShare
                 entered = DateTime.UtcNow;
                 active = true;
                 if (pointerActivity != null) pointerActivity(true);
+                if (dragEdge != null) dragEdge(-edge);
                 return;
             }
             if (packet.Kind == Packet.Leave) { Release(); return; }
@@ -352,7 +417,7 @@ namespace MyMouseShare
                     Native.InjectMouse(1, packet.A, packet.B);
                     Rectangle bounds = Screen.PrimaryScreen.Bounds;
                     int x = Cursor.Position.X;
-                    if (edge != 0 && held.Count == 0 && (DateTime.UtcNow - entered).TotalMilliseconds > 450 &&
+                    if (!dragging && edge != 0 && held.Count == 0 && (DateTime.UtcNow - entered).TotalMilliseconds > 450 &&
                         (edge < 0 ? packet.A > 0 && x >= bounds.Right - 1 : packet.A < 0 && x <= bounds.Left))
                     {
                         Release();
@@ -395,7 +460,7 @@ namespace MyMouseShare
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(460, 0) };
         private readonly CheckBox edges = new CheckBox { Text = "Switch at the screen edge", Checked = true, AutoSize = true };
         private readonly CheckBox shareFiles = new CheckBox { Text = "Share copied files on paste", Checked = true, AutoSize = true };
-        private readonly CheckBox shareClipboard = new CheckBox { Text = "Share clipboard text", Checked = true, AutoSize = true };
+        private readonly CheckBox shareClipboard = new CheckBox { Text = "Share clipboard text and images", Checked = true, AutoSize = true };
         private readonly CheckBox showPing = new CheckBox { Text = "Ping the pointer when it arrives", Checked = true, AutoSize = true };
         private readonly CheckBox forcePointer = new CheckBox { Text = "Add a ring around the pointer while receiving", AutoSize = true };
         private readonly ClipboardBridge clipboard = new ClipboardBridge();
@@ -416,35 +481,84 @@ namespace MyMouseShare
         private volatile Connection link;
         private CancellationTokenSource session;
         private bool sending, connected, remote, swallowF12, pendingSwitch;
+        private readonly CheckBox refreshMouseKeys = new CheckBox
+        {
+            Text = "Refresh Windows Mouse Keys at startup and after sleep", AutoSize = true
+        };
+        private readonly System.Windows.Forms.Timer mouseKeysRefresh =
+            new System.Windows.Forms.Timer { Interval = 1200 };
+        private Task mouseKeysWork;
+        private bool swallowRefresh;
+        private bool refreshShortcutRegistered;
+        private const int RefreshHotkeyId = 0x4D53;
+        private readonly Label mouseKeysResult = new Label { AutoSize = true, MaximumSize = new Size(480, 0), Visible = false };
+        private readonly ToolStripMenuItem mouseKeysTrayResult = new ToolStripMenuItem { Enabled = false, Visible = false };
         private DateTime switchDeadline;
+        private DateTime nextWake;
+        private byte[] wakeMac;
+        private readonly OdysseyAudio audio = new OdysseyAudio();
+        private readonly CheckBox followAudio = new CheckBox
+        {
+            Text = "Follow control with Odyssey audio (HDMI 1 + HDMI 2 PBP)", AutoSize = true
+        };
+        private readonly TextBox wakeAddress = new TextBox { Width = 235, MaxLength = 32 };
         private Thread worker;
         private readonly HashSet<uint> modifiers = new HashSet<uint>();
         private Point anchor, returnPoint;
         private DateTime cooldown;
         private int direction;
         private bool edgeSwitch;
+        private bool leftHeld;
+        private int receivingDragEdge;
+        private bool receiverDragSource;
+        private FileOffer pendingLocalDrop;
+        private FileOffer receiverDropHint;
+        private DateTime receiverHintDeadline;
+        private readonly DragHint dropHint = new DragHint();
+        private readonly System.Windows.Forms.Timer trackDropHint =
+            new System.Windows.Forms.Timer { Interval = 30 };
+        private DateTime localDropDeadline;
+        private readonly DragEdge dragEdgeWindow;
+        private readonly CheckBox shareDrag = new CheckBox
+        {
+            Text = "Allow cross-PC file drag and drop", AutoSize = true
+        };
+
+        private bool startingInTray;
+        protected override bool ShowWithoutActivation { get { return startingInTray; } }
 
         internal Desk(bool startInTray = false, bool restoreStartup = false)
         {
-            Text = "MyMouseShare 3.6.4";
+            Text = "MyMouseShare 4.0";
+            dragEdgeWindow = new DragEdge(HandOffDrag);
             using (Stream resource = typeof(Desk).Assembly.GetManifestResourceStream("MyMouseShare.ico"))
             using (var embedded = new Icon(resource))
                 mouseIcon = (Icon)embedded.Clone();
             Icon = mouseIcon;
             var open = new ToolStripMenuItem("Open MyMouseShare", null, delegate { OpenFromTray(); });
             trayDisconnect = new ToolStripMenuItem("Disconnect", null, delegate { DisconnectByChoice(); }) { Enabled = false };
+            var refresh = new ToolStripMenuItem("Refresh Mouse Keys now", null, delegate { StartMouseKeysRefresh(true); })
+            {
+                ShortcutKeyDisplayString = "Ctrl+Alt+F11"
+            };
             var exit = new ToolStripMenuItem("Exit", null, delegate { exiting = true; Close(); });
             var menu = new ContextMenuStrip();
-            menu.Items.AddRange(new ToolStripItem[] { open, trayDisconnect, new ToolStripSeparator(), exit });
-            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 3.6.4", ContextMenuStrip = menu, Visible = true };
+            menu.Items.AddRange(new ToolStripItem[] { open, trayDisconnect, refresh, mouseKeysTrayResult, new ToolStripSeparator(), exit });
+            tray = new NotifyIcon { Icon = mouseIcon, Text = "MyMouseShare 4.0", ContextMenuStrip = menu, Visible = true };
             tray.DoubleClick += delegate { OpenFromTray(); };
             if (startInTray)
             {
+                startingInTray = true;
                 ShowInTaskbar = false;
-                WindowState = FormWindowState.Minimized;
-                Shown += delegate { Hide(); };
+                Opacity = 0;
+                Shown += delegate
+                {
+                    Hide();
+                    startingInTray = false;
+                    Opacity = 1;
+                };
             }
-            ClientSize = new Size(520, 520);
+            ClientSize = new Size(560, 680);
             MinimumSize = new Size(500, 275);
             StartPosition = FormStartPosition.CenterScreen;
             var column = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
@@ -454,23 +568,47 @@ namespace MyMouseShare
             AddProfileControls(column);
             column.Controls.Add(new Label { Text = "Pairing code for a new PC", AutoSize = true });
             column.Controls.Add(pairing);
+            column.Controls.Add(new Label { Text = "Receiving PC Ethernet MAC for wake (optional)", AutoSize = true });
+            column.Controls.Add(wakeAddress);
+            column.Controls.Add(followAudio);
+            followAudio.Checked = (int)(Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\MyMouseShare", "FollowOdysseyAudio", 0) ?? 0) == 1;
+            followAudio.CheckedChanged += delegate
+            {
+                Microsoft.Win32.Registry.SetValue(@"HKEY_CURRENT_USER\Software\MyMouseShare",
+                    "FollowOdysseyAudio", followAudio.Checked ? 1 : 0);
+            };
+            savedPcs.SelectedIndexChanged += delegate { RefreshWakeAddress(); };
+            pairing.TextChanged += delegate { RefreshWakeAddress(); };
             column.Controls.Add(left);
             column.Controls.Add(edges);
             column.Controls.Add(shareClipboard);
             column.Controls.Add(shareFiles);
+            column.Controls.Add(shareDrag);
+            const string dragPreferences = @"HKEY_CURRENT_USER\Software\MyMouseShare";
+            shareDrag.Checked = Object.Equals(Microsoft.Win32.Registry.GetValue(dragPreferences, "ShareExplorerDropV2", 0), 1);
+            shareDrag.CheckedChanged += delegate
+            {
+                Microsoft.Win32.Registry.SetValue(dragPreferences, "ShareExplorerDropV2", shareDrag.Checked ? 1 : 0);
+            };
             column.Controls.Add(showPing);
             column.Controls.Add(forcePointer);
             column.Controls.Add(alwaysBackup);
             column.Controls.Add(reconnect);
+            column.Controls.Add(refreshMouseKeys);
+            column.Controls.Add(mouseKeysResult);
             var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 7, 0, 7) };
             row.Controls.AddRange(new Control[] { listen, copy, send, stop });
             column.Controls.Add(row);
             column.Controls.Add(status);
             Controls.Add(column);
+            MainMenuStrip = HelpCenter.Menu(this);
+            Controls.Add(MainMenuStrip);
             Font = new Font("Segoe UI", 9);
             status.Text = "Choose Receive on the other PC, then paste its pairing code here.";
             forcePointer.CheckedChanged += delegate { ping.ForcePointer = forcePointer.Checked; };
             LoadSetup();
+            RefreshWakeAddress();
             ping.AlwaysBackup = alwaysBackup.Checked;
             alwaysBackup.CheckedChanged += delegate
             {
@@ -479,6 +617,23 @@ namespace MyMouseShare
             };
             reconnect.CheckedChanged += delegate { Remember(setup.Mode, setup.Selected); };
             if (restoreStartup) Shown += delegate { RestoreStartupRole(); };
+            const string preferences = @"HKEY_CURRENT_USER\Software\MyMouseShare";
+            refreshMouseKeys.Checked = Object.Equals(
+                Microsoft.Win32.Registry.GetValue(preferences, "RefreshMouseKeys", 0), 1);
+            refreshMouseKeys.CheckedChanged += delegate
+            {
+                Microsoft.Win32.Registry.SetValue(preferences, "RefreshMouseKeys", refreshMouseKeys.Checked ? 1 : 0);
+                ScheduleMouseKeysRefresh();
+            };
+            mouseKeysRefresh.Tick += delegate
+            {
+                mouseKeysRefresh.Stop();
+                if (!refreshMouseKeys.Checked) return;
+                StartMouseKeysRefresh(false);
+            };
+            Shown += delegate { ScheduleMouseKeysRefresh(); };
+            Microsoft.Win32.SystemEvents.PowerModeChanged += MouseKeysPowerChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch += MouseKeysSessionChanged;
             send.Click += delegate { Guard(StartSender); };
             listen.Click += delegate { Guard(StartReceiver); };
             stop.Click += delegate { DisconnectByChoice(); };
@@ -487,9 +642,14 @@ namespace MyMouseShare
             {
                 if (remote && (link == null || !link.Alive)) Local();
                 if (link != null) clipboard.Publish(link);
+                if (pendingLocalDrop != null && DateTime.UtcNow >= localDropDeadline) pendingLocalDrop = null;
+                bool draggingFile = sending ? leftHeld : Native.Down(1);
+                int side = link != null && link.Alive && link.DragEnabled && draggingFile && pendingLocalDrop == null
+                    ? (sending ? (!remote && edgeSwitch ? direction : 0) : !receiverDragSource ? receivingDragEdge : 0) : 0;
+                dragEdgeWindow.SetSide(side);
                 if (!pendingSwitch) return;
-                if (!connected || DateTime.UtcNow > switchDeadline) pendingSwitch = false;
-                else if (!swallowF12 && modifiers.Count == 0)
+                if (DateTime.UtcNow > switchDeadline) pendingSwitch = false;
+                else if (connected && !swallowF12 && modifiers.Count == 0)
                 {
                     pendingSwitch = false;
                     Point cursor = Cursor.Position;
@@ -497,6 +657,14 @@ namespace MyMouseShare
                 }
             };
             health.Start();
+            trackDropHint.Tick += delegate
+            {
+                if (link == null || !link.Alive || DateTime.UtcNow >= receiverHintDeadline)
+                    receiverDropHint = null;
+                var pending = pendingLocalDrop ?? receiverDropHint;
+                dropHint.Track(pending == null ? 0 : pending.Files.Length);
+            };
+            trackDropHint.Start();
         }
 
         private void Guard(Action action)
@@ -515,6 +683,8 @@ namespace MyMouseShare
         private CancellationToken BeginSession(bool sender)
         {
             sending = sender;
+            shareDrag.Enabled = false;
+            wakeAddress.Enabled = followAudio.Enabled = false;
             session = new CancellationTokenSource();
             send.Enabled = listen.Enabled = left.Enabled = edges.Enabled = shareClipboard.Enabled = shareFiles.Enabled = false;
             clipboard.Reset();
@@ -548,6 +718,7 @@ namespace MyMouseShare
             listener = endpoint;
             bool share = shareClipboard.Checked;
             bool files = shareFiles.Checked;
+            bool drag = shareDrag.Checked;
             CancellationToken token = BeginSession(false);
             pairing.Text = details.Code;
             copy.Enabled = true;
@@ -574,7 +745,14 @@ namespace MyMouseShare
                                 }), open => Post(() =>
                                 {
                                     if (!token.IsCancellationRequested) ping.TrackMenu(open);
+                                }), side => Post(() =>
+                                {
+                                    if (token.IsCancellationRequested) return;
+                                    receivingDragEdge = side;
+                                    receiverDragSource = false;
                                 }));
+                                FileOffer incomingDrag = null;
+                                DateTime incomingDeadline = DateTime.MinValue;
                                 try
                                 {
                                     connection.Run(details, certificate,
@@ -586,14 +764,61 @@ namespace MyMouseShare
                                             status.Text = "Paired. Keyboard and mouse are ready." + ClipboardStatus(connection);
                                         }), packet =>
                                         {
-                                            if (packet.Kind == Packet.ClipboardText) Post(() =>
+                                            if (packet.Kind == Packet.ClipboardText || packet.Kind == Packet.ClipboardImage) Post(() =>
                                             {
                                                 if (!token.IsCancellationRequested && connection.Alive && link == connection)
-                                                    clipboard.Apply(packet.Text);
+                                                    clipboard.Apply(packet);
                                             });
                                             else if (packet.Kind == Packet.FileOffer) ReceiveFiles(connection, packet.Payload, token);
-                                            else receiver.Receive(packet);
-                                        }, share, files);
+                                            else if (packet.Kind == Packet.RefreshMouseKeys)
+                                            {
+                                                if (receiver.HasControl && packet.A == 0 && packet.B == 0 && packet.C == 0)
+                                                    Post(() =>
+                                                    {
+                                                        if (!token.IsCancellationRequested && connection.Alive && link == connection)
+                                                            StartMouseKeysRefresh(true);
+                                                    });
+                                            }
+                                            else if (packet.Kind == Packet.DragOffer)
+                                            {
+                                                if (receiver.HasControl)
+                                                {
+                                                    incomingDrag = FileOffer.Decode(packet.Payload);
+                                                    incomingDeadline = DateTime.UtcNow.AddSeconds(20);
+                                                    FileOffer pending = incomingDrag;
+                                                    DateTime deadline = incomingDeadline;
+                                                    Post(() =>
+                                                    {
+                                                        if (token.IsCancellationRequested || !connection.Alive || link != connection) return;
+                                                        receiverDropHint = pending;
+                                                        receiverHintDeadline = deadline;
+                                                        status.Text = "File selection received. Release on the desktop or in Explorer.";
+                                                    });
+                                                }
+                                            }
+                                            else
+                                            {
+                                                if (incomingDrag != null && (packet.Kind == Packet.Enter ||
+                                                    packet.Kind == Packet.Leave || DateTime.UtcNow >= incomingDeadline))
+                                                {
+                                                    incomingDrag = null;
+                                                    Post(() => ClearDropHint(connection, "File drop canceled."));
+                                                }
+                                                if (incomingDrag != null && packet.Kind == Packet.Key && packet.A == 0x1B)
+                                                {
+                                                    incomingDrag = null;
+                                                    Post(() => ClearDropHint(connection, "File drop canceled."));
+                                                }
+                                                else if (incomingDrag != null && packet.Kind == Packet.Button && packet.A == 4)
+                                                {
+                                                    FileOffer drop = incomingDrag;
+                                                    incomingDrag = null;
+                                                    Point point = Cursor.Position;
+                                                    Post(() => CompleteDrop(connection, drop, point, token));
+                                                }
+                                                else receiver.Receive(packet, incomingDrag != null);
+                                            }
+                                        }, share, files, drag);
                                 }
                                 catch (Exception) { }
                                 finally
@@ -613,16 +838,42 @@ namespace MyMouseShare
             }, token);
         }
 
+        private void RefreshWakeAddress()
+        {
+            if (session != null) return;
+            var saved = savedPcs.SelectedItem as SavedPc;
+            string code = saved != null && String.IsNullOrWhiteSpace(pairing.Text) ? saved.Code : pairing.Text;
+            try { wakeAddress.Text = WakeOnLan.Read(Pairing.Parse(code).Host); }
+            catch (Exception) { wakeAddress.Clear(); }
+        }
+
+        private void RequestWake()
+        {
+            if (wakeMac == null || DateTime.UtcNow < nextWake) return;
+            nextWake = DateTime.UtcNow.AddSeconds(3);
+            byte[] mac = wakeMac;
+            CancellationToken token = session.Token;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (token.IsCancellationRequested) return;
+                try { WakeOnLan.Send(mac); }
+                catch (Exception error) { SetStatus(token, error.Message); }
+            });
+        }
+
         private void StartSender()
         {
             var saved = savedPcs.SelectedItem as SavedPc;
             bool useSaved = saved != null && String.IsNullOrWhiteSpace(pairing.Text);
             Pairing details = Pairing.Parse(useSaved ? saved.Code : pairing.Text);
             string displayName = useSaved ? saved.Alias : details.Host;
+            wakeMac = WakeOnLan.Configure(details.Host, wakeAddress.Text);
+            nextWake = DateTime.MinValue;
             direction = left.Checked ? -1 : 1;
             edgeSwitch = edges.Checked;
             bool share = shareClipboard.Checked;
             bool files = shareFiles.Checked;
+            bool drag = shareDrag.Checked;
             CancellationToken token = BeginSession(true);
             InstallHooks();
             status.Text = "Connecting to " + displayName + "…";
@@ -650,21 +901,35 @@ namespace MyMouseShare
                                     clipboard.Reset();
                                     link = connection;
                                     connected = true;
+                                    if (followAudio.Checked) audio.Select(direction > 0);
                                     RememberConnection(details, useSaved ? saved : null);
                                     status.Text = "Connected to " + displayName +
                                         "." + ClipboardStatus(connection) + " " +
                                         "Press Ctrl+Alt+F12 to switch.";
                                 }), packet =>
                                 {
-                                    if (packet.Kind == Packet.ClipboardText) Post(() =>
+                                    if (packet.Kind == Packet.ClipboardText || packet.Kind == Packet.ClipboardImage) Post(() =>
                                             {
                                                 if (!token.IsCancellationRequested && connection.Alive && link == connection)
-                                                    clipboard.Apply(packet.Text);
+                                                    clipboard.Apply(packet);
                                             });
                                             else if (packet.Kind == Packet.FileOffer) ReceiveFiles(connection, packet.Payload, token);
+                                    else if (packet.Kind == Packet.DragOffer)
+                                    {
+                                        FileOffer incoming = FileOffer.Decode(packet.Payload);
+                                        Post(() =>
+                                        {
+                                            if (token.IsCancellationRequested || link != connection ||
+                                                !connection.Alive || !remote || !leftHeld) return;
+                                            Local();
+                                            pendingLocalDrop = incoming;
+                                            localDropDeadline = DateTime.UtcNow.AddSeconds(20);
+                                            status.Text = "Release on the desktop or in the destination Explorer folder.";
+                                        });
+                                    }
                                     else if (packet.Kind == Packet.Return) Post(() => { if (link == connection) Local(); });
                                     else throw new InvalidDataException();
-                                }, share, files);
+                                }, share, files, drag);
                             }
                         }
                         catch (Exception error)
@@ -746,7 +1011,16 @@ namespace MyMouseShare
             if (link != null) link.Dispose();
             clipboard.ClearRemoteFiles(null);
             link = null;
-            sending = connected = pendingSwitch = swallowF12 = false;
+            sending = connected = pendingSwitch = swallowF12 = swallowRefresh = false;
+            wakeMac = null;
+            wakeAddress.Enabled = followAudio.Enabled = true;
+            shareDrag.Enabled = true;
+            leftHeld = receiverDragSource = false;
+            receivingDragEdge = 0;
+            pendingLocalDrop = null;
+            dragEdgeWindow.Hide();
+            receiverDropHint = null;
+            dropHint.Hide();
             modifiers.Clear();
             if (keyboard != IntPtr.Zero) Native.UnhookWindowsHookEx(keyboard);
             if (mouse != IntPtr.Zero) Native.UnhookWindowsHookEx(mouse);
@@ -759,16 +1033,44 @@ namespace MyMouseShare
             status.Text = message;
         }
 
-        private void OpenFromTray()
+        internal void OpenFromTray()
         {
-            ShowInTaskbar = true;
+            ScheduleMouseKeysRefresh();
             WindowState = FormWindowState.Normal;
+            ShowInTaskbar = true;
+            Rectangle work = Screen.FromRectangle(Bounds).WorkingArea;
+            Rectangle overlap = Rectangle.Intersect(Bounds, work);
+            if (overlap.Width < Math.Min(160, Width) ||
+                Top < work.Top || Top > work.Bottom - 32)
+            {
+                work = Screen.FromPoint(Cursor.Position).WorkingArea;
+                Location = new Point(work.Left + Math.Max(0, (work.Width - Width) / 2),
+                    work.Top + Math.Max(0, (work.Height - Height) / 2));
+            }
             Show();
             Activate();
         }
 
+        protected override void OnHandleCreated(EventArgs args)
+        {
+            base.OnHandleCreated(args);
+            refreshShortcutRegistered = Native.RegisterHotKey(Handle, RefreshHotkeyId, 0x4003, 0x7A);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs args)
+        {
+            if (refreshShortcutRegistered) Native.UnregisterHotKey(Handle, RefreshHotkeyId);
+            refreshShortcutRegistered = false;
+            base.OnHandleDestroyed(args);
+        }
+
         protected override void WndProc(ref Message message)
         {
+            if (message.Msg == 0x0312 && message.WParam.ToInt32() == RefreshHotkeyId)
+            {
+                RefreshControlledPointer();
+                return;
+            }
             const int SystemCommand = 0x0112, Minimize = 0xF020, Size = 0x0005, SizeMinimized = 1;
             if (tray != null && message.Msg == SystemCommand && (message.WParam.ToInt64() & 0xFFF0) == Minimize)
             {
@@ -777,7 +1079,80 @@ namespace MyMouseShare
             }
             bool minimized = message.Msg == Size && message.WParam.ToInt64() == SizeMinimized;
             base.WndProc(ref message);
-            if (minimized && tray != null && Visible) BeginInvoke(new Action(Hide));
+            if (minimized && tray != null && Visible)
+                BeginInvoke(new Action(() =>
+                {
+                    if (WindowState == FormWindowState.Minimized) Hide();
+                }));
+        }
+
+        private void RefreshControlledPointer()
+        {
+            if (!remote)
+            {
+                StartMouseKeysRefresh(true);
+                return;
+            }
+            if (Relay(new Packet(Packet.RefreshMouseKeys)))
+                SetMouseKeysResult("Mouse Keys refresh requested on the receiving PC.");
+            else
+                SetMouseKeysResult("Update the receiving PC to use the Mouse Keys shortcut across PCs.");
+        }
+
+        private void StartMouseKeysRefresh(bool manual)
+        {
+            mouseKeysRefresh.Stop();
+            if (mouseKeysWork != null && !mouseKeysWork.IsCompleted)
+            {
+                if (manual) tray.ShowBalloonTip(2500, "Mouse Keys", "Refresh already in progress.", ToolTipIcon.Info);
+                return;
+            }
+
+            SetMouseKeysResult("Mouse Keys refresh in progress…");
+            mouseKeysWork = Task.Run(() =>
+            {
+                try
+                {
+                    MouseKeys.Refresh();
+                    Post(() =>
+                    {
+                        SetMouseKeysResult("Mouse Keys refresh completed at " + DateTime.Now.ToString("T") + ".");
+                        if (manual) tray.ShowBalloonTip(2500, "Mouse Keys", "Refresh complete.", ToolTipIcon.Info);
+                    });
+                }
+                catch (System.ComponentModel.Win32Exception error)
+                {
+                    Post(() =>
+                    {
+                        SetMouseKeysResult("Mouse Keys refresh failed. " + error.Message);
+                        tray.ShowBalloonTip(4000, "Mouse Keys refresh failed", error.Message, ToolTipIcon.Warning);
+                    });
+                }
+            });
+        }
+
+        private void SetMouseKeysResult(string result)
+        {
+            mouseKeysResult.Text = result;
+            mouseKeysResult.Visible = true;
+            mouseKeysTrayResult.Text = result;
+            mouseKeysTrayResult.Visible = true;
+        }
+
+        private void ScheduleMouseKeysRefresh()
+        {
+            mouseKeysRefresh.Stop();
+            if (refreshMouseKeys.Checked) mouseKeysRefresh.Start();
+        }
+
+        private void MouseKeysPowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
+        {
+            if (args.Mode == Microsoft.Win32.PowerModes.Resume) Post(ScheduleMouseKeysRefresh);
+        }
+
+        private void MouseKeysSessionChanged(object sender, Microsoft.Win32.SessionSwitchEventArgs args)
+        {
+            if (args.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) Post(ScheduleMouseKeysRefresh);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs args)
@@ -789,6 +1164,10 @@ namespace MyMouseShare
                 base.OnFormClosing(args);
                 return;
             }
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= MouseKeysPowerChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch -= MouseKeysSessionChanged;
+            mouseKeysRefresh.Dispose();
+            if (mouseKeysWork != null) mouseKeysWork.Wait(3000);
             Remember(setup.Mode, setup.Selected);
             Stop("Closed.");
             ping.Close();
@@ -797,9 +1176,75 @@ namespace MyMouseShare
             tray.ContextMenuStrip.Dispose();
             tray.Dispose();
             mouseIcon.Dispose();
+            health.Stop();
+            dragEdgeWindow.Dispose();
+            trackDropHint.Dispose();
+            dropHint.Dispose();
             base.OnFormClosing(args);
         }
 
+        private void HandOffDrag(FileOffer offer)
+        {
+            Connection connection = link;
+            if (connection == null || !connection.DragEnabled || !dragEdgeWindow.Visible ||
+                (sending ? remote || !leftHeld : receivingDragEdge == 0 || receiverDragSource || !Native.Down(1))) return;
+
+            // Cancel the original Explorer drag. The destination never injects a button-down.
+            if (!Native.InjectKey(0x1B, 1, 0)) return;
+            Native.InjectKey(0x1B, 1, 2);
+            dragEdgeWindow.Hide();
+            if (sending)
+            {
+                Remote(Cursor.Position, Screen.PrimaryScreen.Bounds);
+                if (!remote) return;
+                if (!connection.Files.OfferDrag(offer)) Local();
+                else status.Text = "File selection sent. Keep holding until you are over the destination Explorer folder.";
+            }
+            else
+            {
+                receiverDragSource = connection.Files.OfferDrag(offer);
+                if (receiverDragSource)
+                    status.Text = "File selection sent. Keep holding until you are over the destination Explorer folder.";
+            }
+        }
+
+        private void ClearDropHint(Connection connection, string message)
+        {
+            if (link != connection) return;
+            receiverDropHint = null;
+            dropHint.Hide();
+            status.Text = message;
+        }
+
+        private void CompleteDrop(Connection connection, FileOffer offer, Point position, CancellationToken token)
+        {
+            if (token.IsCancellationRequested || connection == null || !connection.Alive || link != connection) return;
+            ClearDropHint(connection, "Checking the Explorer drop location…");
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    string folder = ExplorerDrop.FolderAt(position);
+                    if (token.IsCancellationRequested || !connection.Alive) return;
+                    if (folder == null)
+                    {
+                        SetStatus(token, "Drop canceled. Release on the desktop or in a single-tab Explorer folder.");
+                        return;
+                    }
+                    if (!connection.Send(new Packet(Packet.DragCommit, offer.Id.ToByteArray()))) return;
+                    SetStatus(token, "Copying " + offer.Files.Length + " file(s) to " + folder);
+                    ExplorerDrop.Copy(folder, connection.Files, offer, token);
+                    SetStatus(token, "Dropped " + offer.Files.Length + " file(s) into " + folder);
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException error) { SetStatus(token, "File drop failed. " + error.Message); }
+                catch (UnauthorizedAccessException error) { SetStatus(token, "File drop failed. " + error.Message); }
+                catch (System.Runtime.InteropServices.ExternalException error)
+                { SetStatus(token, "Explorer could not resolve the drop. " + error.Message); }
+            }) { IsBackground = true, Name = "MyMouseShare Explorer drop" };
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+        }
         private bool Relay(Packet packet)
         {
             var current = link;
@@ -815,6 +1260,7 @@ namespace MyMouseShare
                 Math.Max(bounds.Left + 3, Math.Min(bounds.Right - 4, position.X)), position.Y);
             anchor = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
             remote = true;
+            if (followAudio.Checked) audio.Select(direction < 0);
             Native.SetCursorPos(anchor.X, anchor.Y);
             status.Text = "Controlling the other PC. Ctrl+Alt+F12 returns control here.";
         }
@@ -824,6 +1270,7 @@ namespace MyMouseShare
             if (!remote) return;
             remote = false;
             Relay(new Packet(Packet.Leave));
+            if (followAudio.Checked) audio.Select(direction > 0);
             cooldown = DateTime.UtcNow.AddMilliseconds(750);
             Native.SetCursorPos(returnPoint.X, returnPoint.Y);
             if (showPing.Checked) ping.Pulse();
@@ -845,6 +1292,23 @@ namespace MyMouseShare
                     }
                     bool control = modifiers.Contains(0xA2) || modifiers.Contains(0xA3);
                     bool alt = modifiers.Contains(0xA4) || modifiers.Contains(0xA5);
+                    if (key.Virtual == 0x7A && (swallowRefresh || (!up && control && alt)))
+                    {
+                        if (up) swallowRefresh = false;
+                        else if (!swallowRefresh)
+                        {
+                            swallowRefresh = true;
+                            Post(RefreshControlledPointer);
+                        }
+                        return new IntPtr(1);
+                    }
+                    if (pendingLocalDrop != null && !up && (key.Virtual == 0x1B ||
+                        (key.Virtual == 0x7B && control && alt)))
+                    {
+                        pendingLocalDrop = null;
+                        status.Text = "File drop canceled.";
+                        return new IntPtr(1);
+                    }
                     if (key.Virtual == 0x7B && (swallowF12 || (!up && control && alt)))
                     {
                         if (up) swallowF12 = false;
@@ -855,7 +1319,9 @@ namespace MyMouseShare
                             else
                             {
                                 pendingSwitch = true;
-                                switchDeadline = DateTime.UtcNow.AddSeconds(3);
+                                bool waking = !connected && wakeMac != null;
+                                switchDeadline = DateTime.UtcNow.AddSeconds(waking ? 45 : 3);
+                                if (waking) RequestWake();
                             }
                         }
                         return new IntPtr(1);
@@ -890,8 +1356,23 @@ namespace MyMouseShare
                             (direction < 0 ? point.X == bounds.Left : point.X == bounds.Right - 1))
                             Remote(point, bounds);
                     }
-                    else if (remote)
+                    else
                     {
+                        if (kind == 0x201) leftHeld = true;
+                        if (kind == 0x202)
+                        {
+                            leftHeld = false;
+                            if (pendingLocalDrop != null)
+                            {
+                                FileOffer drop = pendingLocalDrop;
+                                var connection = link;
+                                var token = session.Token;
+                                pendingLocalDrop = null;
+                                Post(() => CompleteDrop(connection, drop, point, token));
+                                return new IntPtr(1);
+                            }
+                        }
+                        if (!remote) return Native.CallNextHookEx(mouse, code, message, data);
                         int[] flags = { 2, 4, 0, 8, 16, 0, 32, 64, 0, 0x800, 128, 256, 0, 0x1000 };
                         int index = kind - 0x201;
                         if (index >= 0 && index < flags.Length && flags[index] != 0)
@@ -916,32 +1397,28 @@ namespace MyMouseShare
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
+            bool startup = Array.IndexOf(args, "--startup") >= 0;
+            bool startInTray = startup || Array.IndexOf(args, "--tray") >= 0;
+            using (var openRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MyMouseShare.OpenWindow"))
             using (var instance = new Mutex(true, @"Local\MyMouseShare", out first))
             {
-                bool startup = Array.IndexOf(args, "--startup") >= 0;
-                if (first) Application.Run(new Desk(startup || Array.IndexOf(args, "--tray") >= 0, startup));
+                if (!first)
+                {
+                    if (!startInTray) openRequest.Set();
+                    return;
+                }
+
+                using (var desk = new Desk(startInTray, startup))
+                using (var requests = new System.Windows.Forms.Timer { Interval = 150 })
+                {
+                    requests.Tick += delegate
+                    {
+                        if (openRequest.WaitOne(0)) desk.OpenFromTray();
+                    };
+                    desk.Shown += delegate { requests.Start(); };
+                    Application.Run(desk);
+                }
             }
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

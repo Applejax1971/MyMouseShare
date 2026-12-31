@@ -1,0 +1,26 @@
+# Connection does not start
+Check that both PCs are awake and on the same LAN. Open the app on the receiver and select Receive on this PC. Confirm that the sending PC has the receiver's current code and is connecting to the intended PC. If Windows Firewall blocks the connection, use the receiver firewall helper from the ZIP to allow the sending PC's current LAN IPv4 address. Keep pairing codes out of screenshots and public reports.
+
+# Pointer disappears, changes size, or loses resize arrows
+Try Ctrl+Alt+F11 while controlling the affected PC, or use Refresh Mouse Keys now from that PC's tray menu. Wait for the completion status and check a menu and a window corner. Toggling Windows Mouse Keys off and on has helped on some systems. A reboot can reproduce the behavior. A directly connected mouse is also useful for checking the native pointer.
+
+# Pointer seems stuck after switching
+Press Ctrl+Alt+F12 to return to the sending PC. If the receiving PC is at the Windows password prompt, unlock it with a keyboard connected to that PC, then try again. Windows protects the sign-in desktop from normal app input.
+
+# Clipboard or file paste does not work
+Check the corresponding setting on both PCs and reconnect. Image paste needs compatible versions on both ends and a destination that accepts images, such as Paint. For files, use Explorer Copy and Paste, keep the source file in place, and keep the session connected. A read error may mean the source file changed, was moved, or is unsupported.
+
+# Drag crosses the edge but no file appears
+Enable file sharing and cross-PC drag and drop on both PCs, then reconnect. Hold the left button until the file-count marker appears. Release on the desktop, on a folder icon, or over the file list in an open single-tab Explorer folder. Address bars, navigation panes, and other apps cancel the drop. Read the status line for the result. The app notifies Windows after a successful drop. If an older build leaves the view stale, press F5 in Explorer and update the destination.
+
+# PC does not wake
+Check the receiving PC's wired Ethernet MAC and whether the adapter and firmware permit Wake-on-LAN from sleep. On the receiving PC, powercfg /devicequery wake_armed lists devices Windows allows to wake it. If the screen wakes to a password prompt, unlock it locally.
+
+# Odyssey audio plays from the wrong pane
+Use HDMI 1 on the left and HDMI 2 on the right in PBP mode. Set both Windows audio outputs to the Odyssey. Check the receiver side and the follow-audio setting on the sender. Try the monitor's PBP Sound Source menu to confirm each pane can play audio.
+
+# App opens or hides unexpectedly
+Open the running app from Start or right-click the mouse tray icon and select Open MyMouseShare. Use Exit from the tray before running the installer. If the app does not start at sign-in, check Windows Startup Apps and Resume last session at Windows sign-in.
+
+# Report an issue
+Use Help, then Report an issue. Include the versions on both PCs, Windows versions, the direction of transfer, the action you took, and the exact status text. Leave out pairing codes, private filenames, and identifying screenshots.

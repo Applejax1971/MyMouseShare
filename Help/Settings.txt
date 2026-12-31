@@ -1,0 +1,23 @@
+# Pairing and saved PCs
+Saved receiving PCs lists the connections stored under your Windows account. Select an entry to use its saved code. Alias names a new pairing or renames the selected entry. Save PC stores the pairing. Remove saved PC removes the local entry. Pairing code for a new PC accepts the code shown by the receiver.
+
+# Connection buttons
+Receive on this PC waits for a sending PC. Copy pairing code copies the receiver's private connection code. Connect starts the selected or pasted connection. Disconnect stops the current session. If resume is enabled, the last successful role can resume at the next sign-in.
+
+# Ethernet MAC for wake
+On the sending PC, enter the wired Ethernet MAC address of the receiving PC. While MyMouseShare is waiting to reconnect, Ctrl+Alt+F12 can send a Wake-on-LAN request. The receiving PC's adapter and firmware must support and allow wake. Unlock Windows locally if prompted.
+
+# Follow control with Odyssey audio
+For a supported Samsung Odyssey G95C in HDMI 1 left and HDMI 2 right PBP mode, this switches the monitor's audio pane as control changes. Set both PCs to use the monitor's HDMI audio output and choose the correct side. Audio is selected at the monitor.
+
+# Side and screen edge
+Receiving PC is to the left sets the receiving PC's position relative to the sender. Clear it for the right side. Switch at the screen edge enables edge switching. Ctrl+Alt+F12 works when edge switching is off.
+
+# Clipboard and file movement
+Share clipboard text and images enables plain text and PNG images when the peer supports them. Images are limited to 8 MiB and 16 megapixels. Share copied files on paste advertises selected regular files and streams the contents on demand. Allow cross-PC file drag and drop also requires file sharing and screen-edge switching. Use the blue strip and drop on an eligible filesystem destination. Folder transfers, Cut/Move, and links are outside this release's file-sharing scope. Reconnect after changing these connection options.
+
+# Pointer appearance
+Ping the pointer when it arrives briefly highlights the pointer. Add a ring around the pointer while receiving adds a persistent visual aid during remote control. Always draw backup pointer while receiving keeps an app-rendered pointer active. Start with that option off if Windows already shows its normal pointer.
+
+# Sign-in and Mouse Keys
+Resume last session at Windows sign-in restores the last receiving role or successful connection. Refresh Windows Mouse Keys at startup and after sleep refreshes the local Windows accessibility setting after launch, wake, unlock, or opening the app from the tray. If Mouse Keys is on, it turns off briefly and returns to on. If it is off, the refresh turns it on. The most recent result appears in the window and tray menu.

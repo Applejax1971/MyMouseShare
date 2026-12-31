@@ -1,0 +1,17 @@
+# Connect two Windows PCs
+1. Install MyMouseShare on both PCs. If upgrading, choose Exit from the tray icon before running the installer.
+2. On the receiving PC, select Receive on this PC, then Copy pairing code.
+3. On the sending PC, paste the code, set the receiving PC's side, and select Connect. Optionally enter an alias and select Save PC to reuse the pairing.
+4. Move across the configured screen edge or press Ctrl+Alt+F12 to switch. Keep pairing codes private.
+
+# Copy and paste
+Enable the same clipboard options on both PCs. Copy text or a screenshot on either PC, switch control, and paste in the destination app. For files, copy in Explorer and paste into a folder. File contents transfer when the destination requests them during paste.
+
+# Drag regular files
+Enable file sharing and drag and drop on both PCs. Keep screen-edge switching on. Drag into the blue strip, hold until the file-count marker appears, then release on the desktop, on a recognized folder icon, or in an open single-tab Explorer folder. Release over an invalid target or press Esc to cancel. Existing names are preserved and the source file stays in place.
+
+# Recover the pointer
+Ctrl+Alt+F11 refreshes Mouse Keys on the PC you are controlling. Ctrl+Alt+F12 returns control to the sending PC. The tray menu also has a local Mouse Keys refresh command.
+
+# Tray and sign-in
+Closing the window with X hides it in the notification area. Reopen from the tray or Start menu. Choose Exit to stop the app. The installer adds a startup shortcut and the app can resume its last connection or receiving role.

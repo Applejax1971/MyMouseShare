@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
@@ -108,6 +108,9 @@ namespace MyMouseShare
         private readonly object offersLock = new object();
         private readonly SemaphoreSlim readSlots = new SemaphoreSlim(2);
         private FileOffer offered;
+        private readonly Dictionary<Guid, FileOffer> dragOffers = new Dictionary<Guid, FileOffer>();
+        private readonly Queue<Guid> dragOrder = new Queue<Guid>();
+        private readonly HashSet<Guid> readyDrags = new HashSet<Guid>();
         private int nextRequest;
 
         private sealed class ReadReply
@@ -127,6 +130,31 @@ namespace MyMouseShare
                 if (!link.Send(new Packet(Packet.FileOffer, offer.Encode()))) return false;
                 offered = offer;
                 return true;
+            }
+        }
+
+        internal bool OfferDrag(FileOffer offer)
+        {
+            lock (offersLock)
+            {
+                if (!link.Send(new Packet(Packet.DragOffer, offer.Encode()))) return false;
+                if (dragOrder.Count == 16)
+                {
+                    Guid expired = dragOrder.Dequeue();
+                    dragOffers.Remove(expired);
+                    readyDrags.Remove(expired);
+                }
+                dragOrder.Enqueue(offer.Id);
+                dragOffers.Add(offer.Id, offer);
+                return true;
+            }
+        }
+
+        internal void ApproveDrag(Guid id)
+        {
+            lock (offersLock)
+            {
+                if (dragOffers.ContainsKey(id)) readyDrags.Add(id);
             }
         }
 
@@ -202,9 +230,14 @@ namespace MyMouseShare
                 OfferedFile file;
                 lock (offersLock)
                 {
-                    if (offered == null || offered.Id != id || packet.C < 0 || packet.C >= offered.Files.Length)
-                        throw new IOException();
-                    file = offered.Files[packet.C];
+                    FileOffer selection = offered;
+                    if (selection == null || selection.Id != id)
+                    {
+                        if (!readyDrags.Contains(id) || !dragOffers.TryGetValue(id, out selection))
+                            throw new IOException();
+                    }
+                    if (packet.C < 0 || packet.C >= selection.Files.Length) throw new IOException();
+                    file = selection.Files[packet.C];
                 }
                 if (offset < 0 || count < 1 || count > Chunk || offset > file.Length || count > file.Length - offset)
                     throw new IOException();
@@ -444,4 +477,3 @@ namespace MyMouseShare
         public void UnlockRegion(long offset, long count, int type) { Marshal.ThrowExceptionForHR(unchecked((int)0x80030001)); }
     }
 }
-

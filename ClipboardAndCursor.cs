@@ -1,5 +1,7 @@
-using System;
+﻿using System;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -65,6 +67,16 @@ namespace MyMouseShare
                     sequence = current;
                     return;
                 }
+                if (connection.ImagesEnabled)
+                {
+                    byte[] image = CaptureImage();
+                    if (Native.GetClipboardSequenceNumber() != current) return;
+                    if (image != null)
+                    {
+                        if (connection.Send(new Packet(Packet.ClipboardImage, image))) sequence = current;
+                        return;
+                    }
+                }
                 string text = Clipboard.GetText(TextDataFormat.UnicodeText);
                 if (Native.GetClipboardSequenceNumber() != current) return;
                 if (String.IsNullOrEmpty(text) ||
@@ -84,6 +96,82 @@ namespace MyMouseShare
             catch (ArgumentException) { sequence = Native.GetClipboardSequenceNumber(); }
             catch (NotSupportedException) { sequence = Native.GetClipboardSequenceNumber(); }
             finally { System.Threading.Monitor.Exit(gate); }
+        }
+
+        private const long MaxPixels = 16L * 1024 * 1024;
+
+        private static byte[] CaptureImage()
+        {
+            if (!Clipboard.ContainsImage() && !Clipboard.ContainsData("PNG")) return null;
+            using (var image = Clipboard.GetImage())
+            {
+                if (image != null)
+                {
+                    if ((long)image.Width * image.Height > MaxPixels) return null;
+                    using (var stream = new MemoryStream())
+                    {
+                        image.Save(stream, ImageFormat.Png);
+                        return stream.Length <= Connection.ImageLimit ? stream.ToArray() : null;
+                    }
+                }
+            }
+            using (var png = Clipboard.GetData("PNG") as MemoryStream)
+            {
+                if (png == null || png.Length > Connection.ImageLimit) return null;
+                byte[] data = png.ToArray();
+                return HasSupportedPngHeader(data) ? data : null;
+            }
+        }
+
+        private static bool HasSupportedPngHeader(byte[] png)
+        {
+            if (png.Length < 33 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71 ||
+                png[4] != 13 || png[5] != 10 || png[6] != 26 || png[7] != 10 ||
+                png[12] != 'I' || png[13] != 'H' || png[14] != 'D' || png[15] != 'R')
+                return false;
+            uint width = ReadPngDimension(png, 16);
+            uint height = ReadPngDimension(png, 20);
+            return width > 0 && height > 0 && width <= MaxPixels && height <= MaxPixels &&
+                (long)width * height <= MaxPixels;
+        }
+
+        private static uint ReadPngDimension(byte[] png, int offset)
+        {
+            return ((uint)png[offset] << 24) | ((uint)png[offset + 1] << 16) |
+                ((uint)png[offset + 2] << 8) | png[offset + 3];
+        }
+
+        internal void Apply(Packet packet)
+        {
+            if (packet.Kind == Packet.ClipboardText) Apply(packet.Text);
+            else ApplyImage(packet.Payload);
+        }
+
+        private void ApplyImage(byte[] png)
+        {
+            if (!HasSupportedPngHeader(png)) return;
+            lock (gate)
+            {
+                try
+                {
+                    using (var stream = new MemoryStream(png, false))
+                    using (var decoded = Image.FromStream(stream, false, true))
+                    using (var bitmap = new Bitmap(decoded))
+                    {
+                        var data = new DataObject();
+                        data.SetImage(bitmap);
+                        stream.Position = 0;
+                        data.SetData("PNG", false, stream);
+                        Clipboard.SetDataObject(data, true, 3, 20);
+                    }
+                    remoteFiles = null;
+                    remoteSource = null;
+                    sequence = Native.GetClipboardSequenceNumber();
+                }
+                catch (ArgumentException) { }
+                catch (ExternalException) { }
+                catch (OutOfMemoryException) { }
+            }
         }
 
         internal void Apply(string text)
@@ -458,13 +546,3 @@ namespace MyMouseShare
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
